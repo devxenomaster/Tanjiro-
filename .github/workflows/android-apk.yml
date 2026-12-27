@@ -22,20 +22,63 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
+      - name: Install Android SDK packages
+        shell: bash
+        run: |
+          set -e
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses >/dev/null
+          "$SDKMANAGER" --install "platform-tools" "platforms;android-35" "build-tools;35.0.0"
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
 
-      - name: Bundle the original game and Tanjiro model
+      - name: Rebuild original game and bundled Tanjiro model
+        shell: bash
         run: |
-          mkdir -p app/src/main/assets
-          cp index.html app/src/main/assets/index.html
-          cp game.html.gz app/src/main/assets/game.html.gz
-          cp tanjiro.glb.gz app/src/main/assets/tanjiro.glb.gz
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import gzip
+
+          root = Path(".")
+          assets = Path("app/src/main/assets")
+          assets.mkdir(parents=True, exist_ok=True)
+          model_dir = assets / "tanjiro-parts"
+          model_dir.mkdir(parents=True, exist_ok=True)
+
+          html_chunks = sorted((root / "payload/game-html-gz").glob("chunk-*.bin"))
+          if len(html_chunks) != 5:
+              raise SystemExit(f"Expected 5 HTML chunks; found {len(html_chunks)}")
+          html_gzip = b"".join(p.read_bytes() for p in html_chunks)
+          html = gzip.decompress(html_gzip)
+          if b"Load Tanjiro" not in html or b"tanjiro-parts" not in html:
+              raise SystemExit("The bundled game HTML failed validation")
+          (assets / "index.html").write_bytes(html)
+
+          compressed_model = bytearray()
+          for i in range(16):
+              part_dir = root / "payload" / f"model-{i:03d}"
+              chunks = sorted(part_dir.glob("chunk-*.bin"))
+              expected = 2 if i in (0, 15) else 3
+              if len(chunks) != expected:
+                  raise SystemExit(f"Model part {i:03d}: expected {expected} chunks; found {len(chunks)}")
+              raw = b"".join(p.read_bytes() for p in chunks)
+              (model_dir / f"part-{i:03d}.bin").write_bytes(raw)
+              compressed_model.extend(raw)
+
+          glb = gzip.decompress(bytes(compressed_model))
+          if glb[:4] != b"glTF":
+              raise SystemExit("Tanjiro model is not a valid GLB file")
+          declared_length = int.from_bytes(glb[8:12], "little")
+          if declared_length != len(glb):
+              raise SystemExit("Tanjiro GLB length check failed")
+          print(f"Game HTML: {len(html):,} bytes")
+          print(f"Tanjiro GLB: {len(glb):,} bytes")
+          print("All 16 bundled model parts validated.")
+          PY
 
       - name: Build APK
         run: gradle --no-daemon assembleDebug
